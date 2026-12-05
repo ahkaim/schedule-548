@@ -4,6 +4,7 @@
 
 const CONFIG = {
   tokenKey: "schedule548_aupd_token",
+  refreshTokenKey: "schedule548_refresh_token",
   tokenFingerprintKey: "schedule548_token_fingerprint",
   cacheUserKey: "schedule548_cache_person_id",
   cacheFilePrefix: "schedule548_cache_",
@@ -102,29 +103,68 @@ async function login() {
 
   await web.present(true);
 
+  // МЭШ хранит refresh-cookie как HttpOnly, поэтому получить его
+  // через document.cookie нельзя. Запрашиваем новую пару токенов
+  // из авторизованного WebView: браузер сам отправляет cookie.
   const result = await web.evaluateJavaScript(`
-    (function() {
-      const item = document.cookie.split(";")
-        .map(x => x.trim())
-        .find(x => x.startsWith("aupd_token="));
+    (async function() {
+      try {
+        const response = await fetch("/v3/token/refresh", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Accept": "application/json",
+            "Content-Type": "application/json"
+          },
+          body: "{}"
+        });
 
-      if (!item) {
-        completion("NO_TOKEN");
-      } else {
-        completion(item.substring("aupd_token=".length));
+        const data = await response.json();
+
+        if (!response.ok ||
+            !data.access_token ||
+            !data.refresh_token) {
+          completion(JSON.stringify({
+            ok: false,
+            status: response.status
+          }));
+        } else {
+          completion(JSON.stringify({
+            ok: true,
+            accessToken: data.access_token,
+            refreshToken: data.refresh_token
+          }));
+        }
+      } catch (e) {
+        completion(JSON.stringify({
+          ok: false,
+          error: String(e && e.message ? e.message : e)
+        }));
       }
-      return 0;
     })();
+    0;
   `, true);
 
-  if (!result || result === "NO_TOKEN") {
-    throw new Error("Не удалось получить авторизацию. Попробуй войти ещё раз.");
+  let pair;
+  try {
+    pair = JSON.parse(result);
+  } catch (e) {
+    throw new Error("Не удалось получить токены МЭШ. Попробуй войти ещё раз.");
   }
 
-  Keychain.set(CONFIG.tokenKey, result);
-  return result;
-}
+  if (!pair || !pair.ok || !pair.accessToken || !pair.refreshToken) {
+    throw new Error(
+      "МЭШ не выдал пару токенов для обновления авторизации. " +
+      "Попробуй снова открыть дневник и войти в аккаунт."
+    );
+  }
 
+  // Refresh-токен одноразовый: сохраняем обе новые части пары сразу.
+  Keychain.set(CONFIG.tokenKey, pair.accessToken);
+  Keychain.set(CONFIG.refreshTokenKey, pair.refreshToken);
+
+  return pair.accessToken;
+}
 async function getToken() {
   if (Keychain.contains(CONFIG.tokenKey)) {
     return Keychain.get(CONFIG.tokenKey);
@@ -183,42 +223,121 @@ async function waitSeconds(seconds) {
   });
 }
 
+async function refreshAuthToken() {
+  if (!Keychain.contains(CONFIG.refreshTokenKey)) {
+    throw new Error("AUTH_EXPIRED");
+  }
+
+  const refreshToken = Keychain.get(CONFIG.refreshTokenKey);
+  const req = new Request("https://school.mos.ru/v3/token/refresh");
+  req.method = "POST";
+  req.headers = {
+    "Cookie": "aupd_refresh_token=" + refreshToken,
+    "Origin": "https://school.mos.ru",
+    "Referer": CONFIG.diaryURL,
+    "Accept": "application/json",
+    "Content-Type": "application/json"
+  };
+  req.body = "{}";
+
+  const raw = await req.loadString();
+  const status = req.response.statusCode;
+
+  console.log("Обновление авторизации МЭШ: HTTP " + status);
+
+  if (status === 401 || status === 403) {
+    throw new Error("AUTH_EXPIRED");
+  }
+
+  if (status < 200 || status >= 300) {
+    throw new Error("Не удалось обновить авторизацию МЭШ: HTTP " + status);
+  }
+
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (e) {
+    throw new Error("МЭШ вернул некорректный ответ при обновлении авторизации.");
+  }
+
+  if (!data.access_token || !data.refresh_token) {
+    throw new Error("AUTH_EXPIRED");
+  }
+
+  // Важно: refresh-токен одноразовый. Сохраняем новую пару немедленно.
+  Keychain.set(CONFIG.tokenKey, data.access_token);
+  Keychain.set(CONFIG.refreshTokenKey, data.refresh_token);
+
+  console.log("Пара токенов МЭШ успешно обновлена.");
+  return data.access_token;
+}
+
 async function apiGet(path, token) {
   let lastError = null;
+  let refreshAttempted = false;
 
   for (let attempt = 1; attempt <= CONFIG.requestAttempts; attempt++) {
-    const req = new Request("https://school.mos.ru" + path);
-    req.method = "GET";
-    req.headers = {
-      "Authorization": "Bearer " + token,
-      "Cookie": "aupd_token=" + token,
-      "Accept": "application/json, text/plain, */*",
-      "X-mes-subsystem": "familyweb",
-      "X-Mes-Role": "student"
-    };
-
     try {
-      const raw = await req.loadString();
-      const status = req.response.statusCode;
+      let activeToken = Keychain.contains(CONFIG.tokenKey)
+        ? Keychain.get(CONFIG.tokenKey)
+        : token;
 
-      console.log("МЭШ HTTP: " + status + " (попытка " + attempt + ")");
+      const makeRequest = async (authToken) => {
+        const req = new Request("https://school.mos.ru" + path);
+        req.method = "GET";
+        req.headers = {
+          "Authorization": "Bearer " + authToken,
+          "Cookie": "aupd_token=" + authToken,
+          "Accept": "application/json, text/plain, */*",
+          "X-mes-subsystem": "familyweb",
+          "X-Mes-Role": "student"
+        };
+
+        const raw = await req.loadString();
+        return {
+          raw,
+          status: req.response.statusCode
+        };
+      };
+
+      let response = await makeRequest(activeToken);
+
+      console.log(
+        "МЭШ HTTP: " + response.status + " (попытка " + attempt + ")"
+      );
       console.log("МЭШ ответ: " +
-        (raw.trim().startsWith("<") ? "HTML" : "не HTML"));
+        (response.raw.trim().startsWith("<") ? "HTML" : "не HTML"));
 
-      if (status === 401) throw new Error("AUTH_EXPIRED");
+      if (response.status === 401 && !refreshAttempted) {
+        refreshAttempted = true;
+        activeToken = await refreshAuthToken();
 
-      if (status >= 500 || status === 429) {
-        throw new Error("Временная ошибка МЭШ: HTTP " + status);
+        // Повторяем тот же API-запрос уже с новым access-токеном.
+        response = await makeRequest(activeToken);
+
+        console.log(
+          "МЭШ HTTP после обновления авторизации: " + response.status
+        );
       }
 
-      if (status < 200 || status >= 300) {
-        throw new Error("Ошибка МЭШ: HTTP " + status);
+      if (response.status === 401) {
+        throw new Error("AUTH_EXPIRED");
+      }
+
+      if (response.status >= 500 || response.status === 429) {
+        throw new Error("Временная ошибка МЭШ: HTTP " + response.status);
+      }
+
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error("Ошибка МЭШ: HTTP " + response.status);
       }
 
       try {
-        return JSON.parse(raw);
+        return JSON.parse(response.raw);
       } catch (e) {
-        throw new Error("МЭШ вернул ответ не в формате JSON. HTTP: " + status);
+        throw new Error(
+          "МЭШ вернул ответ не в формате JSON. HTTP: " + response.status
+        );
       }
     } catch (e) {
       lastError = e;
@@ -235,7 +354,6 @@ async function apiGet(path, token) {
     ? "Не удалось получить ответ МЭШ после нескольких попыток: " + lastError.message
     : "Не удалось связаться с МЭШ.");
 }
-
 async function getSchedule(token) {
   const user = await apiGet("/v1/oauth/userinfo", token);
 
@@ -888,6 +1006,12 @@ try {
   } catch (e) {
     if (String(e.message).includes("AUTH_EXPIRED")) {
       Keychain.remove(CONFIG.tokenKey);
+      if (Keychain.contains(CONFIG.refreshTokenKey)) {
+        Keychain.remove(CONFIG.refreshTokenKey);
+      }
+      if (Keychain.contains(CONFIG.tokenFingerprintKey)) {
+        Keychain.remove(CONFIG.tokenFingerprintKey);
+      }
 
       if (config.runsInWidget) {
         throw new Error(
@@ -905,6 +1029,11 @@ try {
       throw e;
     }
   }
+
+  // apiGet() мог обновить access-токен посреди загрузки расписания.
+  // Поэтому отпечаток считаем заново именно для итогового токена.
+  token = Keychain.get(CONFIG.tokenKey);
+  currentFingerprint = await getTokenFingerprint(token);
 
   const previousPayload = readRawScheduleCache(events.personId);
 
